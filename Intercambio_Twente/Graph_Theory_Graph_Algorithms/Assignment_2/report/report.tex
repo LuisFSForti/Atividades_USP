@@ -1,0 +1,299 @@
+\documentclass[conference]{IEEEtran}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\begin{document}
+
+\title{Can Last Year's Links Predict This Year's?\\
+A Reproduction of Link Prediction on Italian Wikipedia}
+
+\author{
+\IEEEauthorblockN{Luís Filipe Silva Forti}
+\IEEEauthorblockA{Student number 3981932\\
+Group 8, Graph Algorithms\\
+University of Twente, The Netherlands}
+\and
+\IEEEauthorblockN{Ariful Islam Riane}
+\IEEEauthorblockA{Student number 3981886\\
+Group 8, Graph Algorithms\\
+University of Twente, The Netherlands}
+}
+
+\maketitle
+
+\begin{abstract}
+We reproduce Table~3 of the CS224W 2019 project ``Evolution and Link Prediction of the Wikipedia Network'' by Zhang, Shi and He. The table reports the AUC of three link predictors on the Italian Wikipedia link graph:
+\begin{itemize}
+  \item logistic regression on three neighbourhood scores (0.730);
+  \item a temporal version that also uses the scores of the two previous years (0.813);
+  \item a graph neural network that classifies the subgraph around a pair of articles (0.995).
+\end{itemize}
+The original code is no longer online, so we rebuilt the whole pipeline from the report. We use the same dataset, the same metric (AUC), a train/test split by year with pivot 2014, and 3 random seeds. Our GNN gets close to the report: 0.990 against 0.995. Our two logistic regressions score much higher (about 0.97), and the temporal features add almost nothing. We found that about 60\% of new links involve an article that did not exist a year earlier. Such links cannot be predicted from the year before, and counting them would explain part of the difference. Extra checks show no data leakage. The high scores mostly come from random negative pairs being easy to tell apart. With harder negatives, the regressions drop to 0.76, while the GNN keeps 0.92.
+\end{abstract}
+
+\section{Introduction}
+
+Wikipedia articles link to each other, and together they form a large directed graph of human knowledge. Every year editors add millions of new links. In this project we look at one question: \emph{if we know the link graph in one year, can we predict which pairs of articles will get a new link in the next year?} A good answer could help Wikipedia suggest links that are missing. It also tells us something about how knowledge networks grow, and whether they grow like social networks.
+
+The report we reproduce~\cite{zhang2019} studies this on the WikiLinkGraphs dataset~\cite{consonni2019}. It starts from three classic scores for a pair of articles~\cite{libennowell2007}: the Jaccard coefficient, common neighbours and preferential attachment. On top of these it builds two models:
+\begin{itemize}
+  \item a \textbf{temporal logistic regression (TLR)}, which uses the scores of the last three years instead of one;
+  \item a \textbf{graph neural network (GNN)} in the style of SEAL~\cite{zhang2018seal}, which looks at the whole subgraph around a pair of articles.
+\end{itemize}
+Its main result, Table~3, says that both models beat plain logistic regression (LR) on Italian Wikipedia: 0.730 for LR, 0.813 for TLR and 0.995 for the GNN.
+
+The authors' code is offline, and the report leaves several details open, so we had to make our own choices. We report all of them. Our contributions are:
+\begin{enumerate}
+  \item an independent implementation of LR, TLR and the SEAL-style GNN on the full Italian snapshots;
+  \item the finding that most new links involve brand-new articles, which cannot be predicted from the year before. We explain how we handle them and how they may explain the differences with the report;
+  \item as our own change, checks for data leakage and a test with harder negative pairs, to find out where the near-perfect GNN score comes from.
+\end{enumerate}
+
+\section{Data and Method}
+
+\subsection{Data}
+
+WikiLinkGraphs~\cite{consonni2019} contains the network of links between Wikipedia articles, as written by editors, for 9 language editions. There is one snapshot per year, taken on March 1st, from 2001 to 2018. Like the report, we use the Italian edition. Each snapshot is a list of directed links (source page id, target page id), and we use the page ids directly as node ids.
+
+Table~\ref{tab:data} shows the snapshots we use. For 2018 we count 2,117,022 articles and 37,814,105 links, exactly the numbers published for the dataset. Table~3 only needs the years around our training and test points. The earlier years were used in the report for its evolution plots, which we do not reproduce.
+
+\begin{table}[t]
+\centering
+\caption{Snapshots of Italian Wikipedia that we use. Nodes are articles with at least one link. The average degree counts in-links and out-links.}
+\label{tab:data}
+\begin{tabular}{lrrr}
+\toprule
+Year & Nodes & Links & Avg.\ degree \\
+\midrule
+2010 &   877,079 & 14,114,500 & 32.2 \\
+2011 & 1,043,643 & 17,493,277 & 33.5 \\
+2012 & 1,213,952 & 21,066,014 & 34.7 \\
+2013 & 1,377,137 & 24,690,214 & 35.9 \\
+2015 & 1,643,383 & 29,863,668 & 36.3 \\
+2016 & 1,802,951 & 32,517,701 & 36.1 \\
+2017 & 1,917,407 & 35,154,292 & 36.7 \\
+2018 & 2,117,022 & 37,809,782 & 35.7 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Task and train/test split}
+
+Let $G_t$ be the snapshot of year $t$. For an ordered pair of articles $(u,v)$ we want to predict whether the link $u \to v$ is \emph{new} in year $t+1$, using only information up to year $t$:
+\begin{equation}
+f\big(\text{features}_t(u,v)\big) \rightarrow \text{IsEdge}_{t+1}(u,v).
+\end{equation}
+\begin{itemize}
+  \item A \textbf{positive} pair has no link $u\to v$ in $G_t$ and a link in $G_{t+1}$.
+  \item A \textbf{negative} pair has no link in either year and is drawn at random.
+\end{itemize}
+Like the report, we sample $10^4$ positives and $10^4$ negatives for training, and the same for testing.
+
+The report splits the data at the pivot year $t^*=2014$: snapshots before 2014 are for training, and any year $t' \geq 2014$ can be a test year. It does not say which test year Table~3 uses.
+\begin{itemize}
+  \item \textbf{Training:} links that are new in 2013, with features from 2012 and earlier. The label comes from the second snapshot, so labels from 2014 would already use a test-side snapshot. This makes 2012$\to$2013 the latest training step that only uses snapshots before 2014.
+  \item \textbf{Test:} links that are new in 2018, the most recent year, with features from 2017 and earlier.
+\end{itemize}
+
+\textbf{Only existing articles.} Between 2017 and 2018, 3,580,311 links were added, and 60.1\% of them start or end at an article that did not exist yet in 2017 (60.8\% for 2012--2013). Such an article is not in $G_t$ at all, so there is nothing to compute about it: all its scores are zero and its subgraph is empty. Even choosing it as a candidate requires knowing that it will exist next year, which is information from the future. We therefore only use pairs where both articles already exist in $G_t$, for positives and negatives alike.
+
+\subsection{Pair scores, LR and TLR}
+
+Let $\Gamma(x)$ be the neighbours of article $x$. The report does not say whether these are in-links or out-links, so we use both. The three scores of a pair are
+\begin{align}
+\text{JC}(x,y) &= |\Gamma(x)\cap\Gamma(y)| \,/\, |\Gamma(x)\cup\Gamma(y)|,\\
+\text{CN}(x,y) &= |\Gamma(x)\cap\Gamma(y)|,\\
+\text{PA}(x,y) &= |\Gamma(x)|\cdot|\Gamma(y)|.
+\end{align}
+Both models are logistic regressions. A logistic regression learns one weight $w_k$ per feature $f_k$ and a bias $b$. It turns their weighted sum into a probability of a new link:
+\begin{equation}
+P(\text{new link}) = \sigma\Big(b + \sum_k w_k f_k\Big), \qquad \sigma(z) = \frac{1}{1+e^{-z}}.
+\end{equation}
+The weights are fitted by minimising the cross-entropy loss on the training pairs.
+\begin{itemize}
+  \item \textbf{LR} uses the three scores of year $t$: $v_t = [\text{JC}_t, \text{CN}_t, \text{PA}_t]$.
+  \item \textbf{TLR} uses the 9 features $[v_t, v_{t-1}, v_{t-2}]$. An article that did not exist yet in an earlier year gets zeros for that year.
+\end{itemize}
+PA can reach $10^{10}$, so both models use $\log(1+\text{CN})$ and $\log(1+\text{PA})$, and every feature is standardised to mean 0 and standard deviation 1. We use the \texttt{LogisticRegression} class of scikit-learn~\cite{sklearn} with its default settings: L2 regularisation with $C=1$ and the L-BFGS solver.
+
+\subsection{GNN}
+
+We follow SEAL~\cite{zhang2018seal} with GraphSAGE~\cite{hamilton2017} as the GNN, as the report describes. Each pair $(x,y)$ becomes a small graph, which is classified as ``link next year'' or not:
+\begin{enumerate}
+  \item \textbf{Subgraph.} We take all articles within 2 steps of $x$ or $y$ in $G_t$, with at most 100 new articles per step, drawn at random. Some Italian articles have close to $10^5$ neighbours, so without a cap the subgraphs would be far too large. On average a subgraph has 168 nodes. The cap has a cost: when $x$ or $y$ is a hub, its few common neighbours with the other article are often not among the 100 drawn.
+  \item \textbf{Labels.} Each node $i$ gets the double-radius label of SEAL, which is also Eq.~6 of the report:
+  \begin{equation}
+  l(i) = 1 + \min(d_x, d_y) + \lfloor d/2 \rfloor \big(\lfloor d/2 \rfloor + (d \bmod 2) - 1\big).
+  \end{equation}
+  Here $d_x$ is the distance to $x$ with $y$ removed, $d_y$ the distance to $y$ with $x$ removed, and $d=d_x+d_y$. So each distance only counts paths that avoid the other target. This matters most when $x$ and $y$ are linked (about 6\% of our pairs, through a reverse link $y \to x$): without the removal, the two distances of a node would then almost always differ by at most 1. When they are not linked, it only changes nodes that hang on one side. For example, let $i$ be linked to $y$ only, and let $w$ be a common neighbour of $x$ and $y$. Without the removal, the only path from $i$ to $x$ is $i \to y \to w \to x$, so $d_x = 3$. That is just $d_y = 1$ plus the two steps from $y$ to $x$, so it says nothing new about how $i$ is connected to $x$. With the removal, $i$ cannot reach $x$ and gets label 0 instead. $x$ and $y$ get label 1. Nodes that cannot reach $x$ or $y$ in this way get label 0, as in SEAL.
+  \item \textbf{Node features.} A one-hot label (0 to 11; larger labels share the last slot), $\log(1+\text{in-degree})$ and $\log(1+\text{out-degree})$ in $G_t$, and $\log(1+\text{CN}(x,y))$. That gives 15 features; the report mentions ``around 14 to 15''.
+  \item \textbf{Model.} GraphSAGE layers, then one vector per subgraph: the mean over all nodes together with the embeddings of $x$ and $y$. A small MLP turns this vector into a probability.
+  \item \textbf{Training.} The 20{,}000 training pairs (labels 2013) are split at random into 90\% for fitting (18{,}000 pairs) and 10\% for validation (2{,}000 pairs). The model is fitted on the 90\% with Adam and binary cross-entropy loss. After every epoch we compute the AUC on the 10\%, and we stop when it has not improved for 5 epochs (at most 30 epochs). We keep the model of the epoch with the best validation AUC. The test pairs (labels 2018) are only used once, after training, so they never influence which model we keep.
+\end{enumerate}
+The report only gives the hidden size and the optimiser. Table~\ref{tab:gnn} lists all settings. Where the report says nothing, we use the library defaults or common values. We use PyTorch Geometric~\cite{pyg}. The link we predict does not exist yet in $G_t$, so it is never inside its own subgraph.
+
+\begin{table}[t]
+\centering
+\caption{GNN settings.}
+\label{tab:gnn}
+\small
+\begin{tabular}{lll}
+\toprule
+Setting & Value & Source \\
+\midrule
+Hidden size & 12 & report \\
+Optimiser & Adam & report \\
+Learning rate & 0.001 & PyTorch default \\
+Aggregation & mean & PyG default \\
+GraphSAGE layers & 3 & ours \\
+Dropout & 0.5 & ours \\
+Batch size & 128 & ours \\
+Epochs & $\leq 30$, patience 5 & ours \\
+Validation split & 10\% of training pairs & ours \\
+Subgraph & 2 hops, $\leq 100$ per hop & ours \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Evaluation}
+
+Like the report, we use the area under the ROC curve (AUC). This is the chance that a random positive gets a higher score than a random negative: 0.5 is guessing and 1.0 is perfect. We run everything with seeds 0, 1 and 2, and each seed draws new pairs. The report gives one run, so we can only compare with a single number.
+
+\section{Results}
+
+Table~\ref{tab:main} is our version of Table~3, and Fig.~\ref{fig:auc} shows the same numbers next to the report.
+
+\begin{table}[t]
+\centering
+\caption{Table 3 reproduced: AUC on itwiki (test: new links 2017$\to$2018), mean $\pm$ std over 3 seeds.}
+\label{tab:main}
+\begin{tabular}{lccc}
+\toprule
+Method & Report & Ours & Difference \\
+\midrule
+LR  & 0.730 & 0.969 $\pm$ 0.001 & +0.239 \\
+TLR & 0.813 & 0.970 $\pm$ 0.001 & +0.157 \\
+GNN & \textbf{0.995} & \textbf{0.990 $\pm$ 0.001} & $-$0.005 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{table3_auc.png}
+\caption{AUC of LR, TLR and the GNN: the report next to our results. Error bars show the standard deviation over 3 seeds.}
+\label{fig:auc}
+\end{figure}
+
+\textbf{What we reproduce.} The GNN is the best method, and it is very close to the report: 0.990 against 0.995. The main claim of the report holds in our results: the subgraph around a pair says more than the three pair scores. The spread between seeds is small, at most 0.001.
+
+\textbf{What we do not reproduce.} Our LR and TLR are far above the report: 0.97 against 0.73 and 0.81. More importantly, TLR is not better than LR in our results. The gain is 0.001, against +0.083 in the report. So we cannot confirm that the scores of earlier years help.
+
+\section{Differences and Why}
+
+\subsection{Links of new articles}
+
+To see how much the excluded links matter, we also ran a version that includes them (seed 0, without the GNN). To draw its negatives we had to use the articles of year $t+1$. That is information from the future, so this version is \emph{not} a valid result. It only helps to explain the gap. In this version:
+\begin{itemize}
+  \item 59.7\% of the positive test pairs involve a new article, but only 17.9\% of the random negatives do. The fact ``one article is new'' alone already gives AUC 0.709.
+  \item LR drops from 0.970 to 0.859 and TLR to 0.860. That is closer to the report, but still above it, and TLR still does not beat LR.
+\end{itemize}
+So it is quite possible that the authors counted these links. That would explain part of their lower LR score, but not all of it. They probably made other choices too that we cannot see without their code, for example how they sampled negatives.
+
+\subsection{Why the temporal features add nothing for us}
+
+Links are rarely removed from Wikipedia. So the scores of a pair in years $t-1$ and $t-2$ are mostly a smaller copy of its scores in year $t$, and a linear model gets almost no new information from them. The report's gain of 0.083 might come from three places:
+\begin{itemize}
+  \item a different feature scaling: we use logarithms, and raw PA values make the plain LR much weaker;
+  \item a different way of choosing pairs;
+  \item its training positives. In its Section~7, the report defines them as ``all node pairs $(i,j)$ where $\text{IsEdge}(i,j)_t = 1$'' in a training snapshot. Those are links that \emph{exist}, while its test positives are links that are \emph{new} ($\text{IsEdge}_{t'-1}=0$ and $\text{IsEdge}_{t'}=1$). We used new links for both training and testing, so both have the same task.
+\end{itemize}
+
+\subsection{AUC and ties}
+
+The report defines AUC as the share of comparisons in which the positive scores ``higher than or equal to'' the negative, so a tie counts as a win. In the standard AUC, which we use, a tie counts as half a win. For LR, TLR and the GNN the scores are continuous and ties practically never happen, so the two definitions give the same result.
+
+\subsection{Is 0.99 too good? Our extra checks}
+
+A score of 0.99 made us suspicious. So we tested for data leakage, and as our own change to the setup we added a harder test. Table~\ref{tab:checks} shows the results (seed 0).
+\begin{itemize}
+  \item \textbf{No leakage by construction.} No positive pair is linked in the feature year. No test pair appears in the training set. The subgraph only contains an $x$--$y$ edge when the \emph{reverse} link $y\to x$ already exists, which is real information at time $t$.
+  \item \textbf{A strong shortcut.} 81.5\% of the positive pairs are within 2 steps of each other, but only 2.4\% of the random negatives. This single yes/no fact already gives AUC 0.896, and the GNN can read it straight from its labels.
+  \item \textbf{Hard negatives.} We drew negatives from pairs that are exactly 2 steps apart (a random walk $u\to w\to v$) and retrained everything. The regressions drop a lot (LR 0.755, TLR 0.759). They are built from three neighbour scores, and every hard negative shares a neighbour by construction, so those scores lose most of their value. The GNN keeps 0.917.
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Our own checks (seed 0). Top: how far apart the test pairs are. Bottom: AUC with random negatives and with hard negatives that are 2 steps apart.}
+\label{tab:checks}
+\begin{tabular}{lcc}
+\toprule
+\multicolumn{3}{l}{Positives within 2 steps: 81.5\% \quad Negatives: 2.4\%} \\
+\multicolumn{3}{l}{AUC of ``within 2 steps'' alone: 0.896} \\
+\midrule
+Method & Random negatives & Hard negatives \\
+\midrule
+LR  & 0.970 & 0.755 \\
+TLR & 0.971 & 0.759 \\
+GNN & \textbf{0.991} & \textbf{0.917} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+So the near-perfect scores, in our work and probably in the report, mostly show that \emph{random} negatives are easy. Two random Italian articles are almost never close to each other, while most real new links join articles that already share a neighbour. Other work has found the same problem in link-prediction benchmarks~\cite{li2023heart}. Still, the hard-negative test supports the report's main claim even more strongly than Table~3 does. When every pair is close, the three pair scores lose most of their value, but the subgraph still separates the pairs well: 0.917 against 0.759.
+
+\section{What We Learned and Future Work}
+
+\textbf{What we learned.}
+\begin{itemize}
+  \item A reproduction depends on details that a report can easily leave out. One open question, whether links of new articles count, moved LR by more than 0.1 AUC.
+  \item The way negatives are sampled matters as much as the model. With random negatives, LR and the GNN differ by only 0.02 AUC. With hard negatives the gap grows to 0.16.
+  \item It helps to build in small steps. We checked the node and link counts first, then the pair scores, then LR, and the GNN last. That way we found the new-article issue before it could hide inside the GNN.
+\end{itemize}
+
+\textbf{With more time} we would:
+\begin{itemize}
+  \item test on more years (2014--2017) to see whether the results hold over time;
+  \item use harder negatives for all experiments, not only as a check. We never tuned the GNN settings in Table~\ref{tab:gnn}: with random negatives the GNN is already at 0.99, so there is nothing left to gain. With hard negatives (0.917) there is room to improve, so trying other values there, for example a larger hidden size or 3 hops, would be worth it;
+  \item always keep the common neighbours of $x$ and $y$ in the subgraph, so that the size cap does not drop them for hub articles;
+  \item try a less simple way to use the temporal information, for example the change in scores between years, or a recurrent model, as the report also suggests;
+  \item run the same pipeline on another language edition, for example German, to check that the findings are not specific to the Italian edition.
+\end{itemize}
+
+\section*{Code}
+The code is a small Python package (\texttt{src/}) and one Jupyter notebook that runs all steps and shows the intermediate results. A README explains how to install it, get the data and run it. A full run takes about 25 minutes on a laptop CPU.
+
+\begin{thebibliography}{9}
+
+\bibitem{zhang2019}
+Z.~Zhang, Y.~Shi, and X.~He, ``Evolution and link prediction of the Wikipedia network,'' CS224W project report, Stanford University, 2019. [Online]. Available: \url{https://snap.stanford.edu/class/cs224w-2019/project/26424675.pdf}
+
+\bibitem{consonni2019}
+C.~Consonni, D.~Laniado, and A.~Montresor, ``WikiLinkGraphs: A complete, longitudinal and multi-language dataset of the Wikipedia link networks,'' in \emph{Proc. ICWSM}, 2019. Data: \url{https://zenodo.org/records/2539424}
+
+\bibitem{zhang2018seal}
+M.~Zhang and Y.~Chen, ``Link prediction based on graph neural networks,'' in \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2018, pp.~5165--5175.
+
+\bibitem{hamilton2017}
+W.~Hamilton, Z.~Ying, and J.~Leskovec, ``Inductive representation learning on large graphs,'' in \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2017, pp.~1024--1034.
+
+\bibitem{libennowell2007}
+D.~Liben-Nowell and J.~Kleinberg, ``The link-prediction problem for social networks,'' \emph{J. Amer. Soc. Inf. Sci. Technol.}, vol.~58, no.~7, pp.~1019--1031, 2007.
+
+\bibitem{li2023heart}
+J.~Li, H.~Shomer, H.~Mao, S.~Zeng, Y.~Ma, N.~Shah, J.~Tang, and D.~Yin, ``Evaluating graph neural networks for link prediction: Current pitfalls and new benchmarking,'' in \emph{NeurIPS Datasets and Benchmarks Track}, 2023.
+
+\bibitem{pyg}
+M.~Fey and J.~E.~Lenssen, ``Fast graph representation learning with PyTorch Geometric,'' in \emph{ICLR Workshop on Representation Learning on Graphs and Manifolds}, 2019.
+
+\bibitem{sklearn}
+F.~Pedregosa \emph{et al.}, ``Scikit-learn: Machine learning in Python,'' \emph{J. Mach. Learn. Res.}, vol.~12, pp.~2825--2830, 2011.
+
+\end{thebibliography}
+
+\end{document}
